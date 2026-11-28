@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>{{ title }}</h1>
+    <p class="sub">合成拨款 · 线性归属 · 整数最小单位记账</p>
+  </div>
+  <div class="chainhead">
+    <span class="label">当前块高</span>
+    <strong id="current-block">{{ block|units }}</strong>
+    <form method="post" action="{{ url_for('advance_blocks') }}" class="inline">
+      <input type="hidden" name="address" value="{{ focus }}">
+      <input type="number" name="blocks" min="0" max="{{ max_advance }}" step="1"
+             placeholder="推进块数" required aria-label="推进块数">
+      <button type="submit">推进</button>
+    </form>
+  </div>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% if messages %}
+    <div class="flashes">
+      {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
+{% endwith %}
+
+<main>
+  <section class="card">
+    <div class="card-head">
+      <h2>账户总览</h2>
+      <p class="hint">点击地址查看该账户的份额明细。金额均为代币最小单位（整数）。</p>
+    </div>
+    {% if summaries %}
+    <table class="grid">
+      <thead>
+        <tr>
+          <th>地址</th>
+          <th class="num">可领取</th>
+          <th class="num">已领取</th>
+          <th class="num">未解锁</th>
+          <th class="num">持有合计</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in summaries %}
+        <tr class="{{ 'active' if s.address == focus else '' }}">
+          <td><a href="{{ url_for('index', address=s.address) }}">{{ s.address }}</a></td>
+          <td class="num strong">{{ s.claimable|units }}</td>
+          <td class="num">{{ s.claimed|units }}</td>
+          <td class="num muted">{{ s.locked|units }}</td>
+          <td class="num">{{ s.total|units }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+      <p class="empty">还没有任何拨款。</p>
+    {% endif %}
+  </section>
+
+  <div class="columns">
+    <section class="card">
+      <div class="card-head">
+        <h2>份额明细{% if focus %} · {{ focus }}{% endif %}</h2>
+        {% if focus_summary %}
+        <p class="hint">
+          可领取 <strong>{{ focus_summary.claimable|units }}</strong> ·
+          已领取 {{ focus_summary.claimed|units }} ·
+          未解锁 {{ focus_summary.locked|units }}
+        </p>
+        {% endif %}
+      </div>
+
+      {% if focus_lots %}
+      <table class="grid">
+        <thead>
+          <tr>
+            <th>拨款 / 份额</th>
+            <th class="num">份额位置</th>
+            <th class="num">归属区间</th>
+            <th class="num">已解锁</th>
+            <th class="num">已领取</th>
+            <th class="num">可领取</th>
+            <th class="num">未解锁</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for v in focus_lots %}
+          <tr>
+            <td>
+              <span class="tag">#{{ v.lot.grant.id }}</span>
+              <span class="tag sub">lot {{ v.lot.id }}</span>
+              <div class="small">{{ v.lot.grant.label or '（无备注）' }}</div>
+            </td>
+            <td class="num small">{{ v.lot.pos_lo|units }} – {{ (v.lot.pos_hi - 1)|units }}</td>
+            <td class="num small">{{ v.lot.grant.start|units }} → {{ v.lot.grant.end|units }}</td>
+            <td class="num">{{ v.unlocked|units }}</td>
+            <td class="num">{{ v.claimed|units }}</td>
+            <td class="num strong">{{ v.claimable|units }}</td>
+            <td class="num muted">{{ v.locked|units }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th colspan="5">合计</th>
+            <th class="num">{{ focus_summary.claimable|units }}</th>
+            <th class="num">{{ focus_summary.locked|units }}</th>
+          </tr>
+        </tfoot>
+      </table>
+      <form method="post" action="{{ url_for('do_claim') }}" class="row-actions">
+        <input type="hidden" name="owner" value="{{ focus }}">
+        <button type="submit" class="primary"
+          {{ 'disabled' if not focus_summary or focus_summary.claimable == 0 else '' }}>
+          领取 {{ focus_summary.claimable|units if focus_summary else 0 }} 个最小单位
+        </button>
+        <span class="hint">按当前块高结算，同一份额只付一次。</span>
+      </form>
+      {% else %}
+        <p class="empty">该地址当前没有份额。</p>
+      {% endif %}
+    </section>
+
+    <div class="side">
+      <section class="card">
+        <div class="card-head">
+          <h2>转让未解锁份额</h2>
+          <p class="hint">从出让地址「最晚解锁」的未解锁份额划起；受让方沿用原归属区间，可再次转让。</p>
+        </div>
+        <form method="post" action="{{ url_for('do_transfer') }}" class="stack">
+          <input type="hidden" name="address" value="{{ focus }}">
+          <label>出让地址
+            <input type="text" name="sender" value="{{ focus }}" required
+                   placeholder="例如 treasury-drill">
+          </label>
+          <label>受让地址
+            <input type="text" name="recipient" required placeholder="例如 ops-wallet">
+          </label>
+          <label>转让金额（最小单位，整数）
+            <input type="number" name="amount" min="1" max="{{ max_amount }}" step="1"
+                   required placeholder="1000000">
+          </label>
+          <button type="submit" class="primary">转让</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>新建拨款</h2>
+          <p class="hint">起始块及之前解锁量为零，终止块起全部解锁，中间按比例向下取整。</p>
+        </div>
+        <form method="post" action="{{ url_for('new_grant') }}" class="stack">
+          <label>收款地址
+            <input type="text" name="beneficiary" required placeholder="例如 team-vesting">
+          </label>
+          <div class="two">
+            <label>归属起始块
+              <input type="number" name="start_block" min="0" step="1" required
+                     value="{{ block }}">
+            </label>
+            <label>归属终止块
+              <input type="number" name="end_block" min="1" step="1" required
+                     value="{{ block + 100000 }}">
+            </label>
+          </div>
+          <label>拨款金额（最小单位，整数）
+            <input type="number" name="total" min="1" max="{{ max_amount }}" step="1"
+                   required placeholder="1000000000000">
+          </label>
+          <label>备注（可选）
+            <input type="text" name="label" maxlength="120" placeholder="例如 团队四年归属">
+          </label>
+          <button type="submit" class="primary">创建拨款</button>
+        </form>
+      </section>
+    </div>
+  </div>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>拨款列表</h2>
+    </div>
+    {% if grants %}
+    <table class="grid">
+      <thead>
+        <tr>
+          <th>#</th><th>收款地址</th><th>备注</th>
+          <th class="num">总额</th><th class="num">起始块</th><th class="num">终止块</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for g in grants %}
+        <tr>
+          <td>{{ g.id }}</td>
+          <td><a href="{{ url_for('index', address=g.beneficiary) }}">{{ g.beneficiary }}</a></td>
+          <td class="small">{{ g.label or '—' }}</td>
+          <td class="num">{{ g.total|units }}</td>
+          <td class="num">{{ g.start|units }}</td>
+          <td class="num">{{ g.end|units }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+      <p class="empty">还没有任何拨款。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>操作流水</h2>
+      <p class="hint">每次推进、转让、领取都记在生效时的块高上；流水只增不改。</p>
+    </div>
+    {% if journal %}
+    <table class="grid compact">
+      <thead>
+        <tr>
+          <th>时间 (UTC)</th><th>块高</th><th>类型</th><th>拨款</th>
+          <th>出让</th><th>受让</th><th class="num">数量</th><th>份额位置</th><th>备注</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for j in journal %}
+        <tr>
+          <td class="small">{{ j.at }}</td>
+          <td class="num">{{ j.block|units }}</td>
+          <td><span class="kind {{ j.kind }}">{{ {'grant':'拨款','advance':'推进','transfer':'转让','claim':'领取'}[j.kind] }}</span></td>
+          <td>{{ ('#' ~ j.grant_id) if j.grant_id else '—' }}</td>
+          <td class="small">{{ j.from_addr or '—' }}</td>
+          <td class="small">{{ j.to_addr or '—' }}</td>
+          <td class="num">{{ j.amount|units }}</td>
+          <td class="num small">
+            {% if j.pos_lo is not none %}{{ j.pos_lo|units }} – {{ (j.pos_hi - 1)|units }}{% else %}—{% endif %}
+          </td>
+          <td class="small">{{ j.note }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+      <p class="empty">还没有操作记录。</p>
+    {% endif %}
+  </section>
+
+  <section class="card note">
+    <h2>演练说明</h2>
+    <ul>
+      <li>所有金额按代币最小单位记整数，不经过浮点。</li>
+      <li>累计解锁量：起始块及之前为 0；终止块及之后为全额；区间内为
+        <code>floor(总额 × (当前块 − 起始块) ÷ (终止块 − 起始块))</code>，按大整数直接计算，不逐单位展开。</li>
+      <li>转让只动未解锁份额，按最晚解锁优先划出；受让方继承份额原归属区间，可继续转让。</li>
+      <li>未解锁份额不足时整笔转让回滚，账面保持不变。</li>
+      <li>推进块高只改一个计数，单次可达 {{ max_advance|units }} 块，不会逐块计算。</li>
+      <li>账面存于 SQLite（数据目录挂载卷），重启容器可继续操作。</li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>

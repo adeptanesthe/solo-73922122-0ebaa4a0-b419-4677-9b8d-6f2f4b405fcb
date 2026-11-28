@@ -1,0 +1,7 @@
+.git
+__pycache__
+*.py[cod]
+data
+*.sqlite3
+tests
+README.md

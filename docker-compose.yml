@@ -1,0 +1,17 @@
+services:
+  vesting:
+    build: .
+    image: token-vesting-drill:latest
+    container_name: vesting-drill
+    ports:
+      - "8000:8000"
+    environment:
+      VESTING_DB: /data/vesting.sqlite3
+      VESTING_SECRET: change-me-in-production
+      PORT: "8000"
+    volumes:
+      - vesting-data:/data
+    restart: unless-stopped
+
+volumes:
+  vesting-data:
