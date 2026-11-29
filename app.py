@@ -30,7 +30,14 @@ most once.
 
 Everything is O(lots touched) per operation: neither the grant size nor the
 number of blocks advanced is iterated over, so 10^12-unit grants and 10^12
-block advances are instant.
+block advances are instant.  A claim locates its owner's lots through the
+partial index ``idx_lots_open`` on ``(owner, grant_id, pos_lo)``: fully
+claimed lots are absent from the index entirely, and the sargable
+``pos_lo < unlock_watermark`` range ends the index scan at the unlock
+boundary, so still-locked lots are never read.  Its lookup and arithmetic
+cost therefore grows only with the number of segments actually paid in that
+claim.  Advancing the block height changes one counter and writes one
+journal row: it neither scans lots nor updates anything per block.
 """
 
 from __future__ import annotations
@@ -199,6 +206,20 @@ CREATE TABLE IF NOT EXISTS lots (
 
 CREATE INDEX IF NOT EXISTS idx_lots_owner ON lots(owner);
 CREATE INDEX IF NOT EXISTS idx_lots_grant ON lots(grant_id);
+-- Composite seek key for owner-then-grant lookups over every lot.
+CREATE INDEX IF NOT EXISTS idx_lots_owner_grant ON lots(owner, grant_id);
+-- The claim path's working index.  It is partial (only lots that still hold
+-- unclaimed shares are indexed, so fully claimed lots are skipped at the
+-- storage layer) and carries ``pos_lo`` as its last key: within one grant the
+-- payable lots are a position prefix, so the sargable predicate
+-- ``pos_lo < unlock_watermark`` lets the engine stop the index range scan at
+-- the watermark instead of walking every open lot.  ``CREATE INDEX IF NOT
+-- EXISTS`` makes this an automatic, non-destructive upgrade on any older
+-- ledger; connect() additionally rebuilds it if an older two-column copy
+-- without ``pos_lo`` is found.
+CREATE INDEX IF NOT EXISTS idx_lots_open
+    ON lots(owner, grant_id, pos_lo)
+    WHERE claimed < pos_hi - pos_lo;
 
 -- Append-only journal of every value movement, for audit.
 CREATE TABLE IF NOT EXISTS journal (
@@ -246,6 +267,36 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _migrate_open_index(conn: sqlite3.Connection) -> None:
+    """Rebuild ``idx_lots_open`` if an older copy lacks the ``pos_lo`` key.
+
+    The first version of the partial index was keyed on ``(owner, grant_id)``
+    only, which cannot range-prune locked lots by position.  The stored CREATE
+    statement always mentions ``pos_lo`` inside its WHERE clause, so the key
+    columns are read through ``PRAGMA index_info`` rather than matched as text.
+    Rebuilding is a one-time operation guarded by the index's key list;
+    ordinary connections do no DDL at all.
+    """
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_lots_open'"
+    ).fetchone()
+    if exists is None:
+        return  # SCHEMA's CREATE INDEX IF NOT EXISTS already built the new one
+    key_columns = [
+        row["name"]
+        for row in conn.execute("PRAGMA index_info('idx_lots_open')")
+    ]
+    if key_columns != ["owner", "grant_id", "pos_lo"]:
+        conn.execute("DROP INDEX idx_lots_open")
+        conn.execute(
+            """
+            CREATE INDEX idx_lots_open
+                ON lots(owner, grant_id, pos_lo)
+                WHERE claimed < pos_hi - pos_lo
+            """
+        )
+
+
 def connect(path: str) -> sqlite3.Connection:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
@@ -255,6 +306,7 @@ def connect(path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
+    _migrate_open_index(conn)
     return conn
 
 
@@ -651,19 +703,103 @@ def transfer(
     return pieces
 
 
+def _claimable_lot_rows(conn: sqlite3.Connection, owner: str, block: int) -> list[sqlite3.Row]:
+    """Lots of ``owner`` with an unlocked-but-unclaimed balance at ``block``.
+
+    Fully claimed lots and lots with no unlocked amount never leave the
+    database engine: both are filtered by index predicates, so the result set
+    -- and every Python-level computation below -- grows only with the number
+    of segments actually paid this time.
+
+    Two index-driven steps, neither of which walks share positions or blocks:
+
+    1. Distinct open grants of the owner, via the partial index
+       ``idx_lots_open``.  Grants whose vesting has not started are skipped
+       here with a plain integer compare, so their watermark is never computed.
+    2. One unlock watermark per distinct grant, computed in Python with
+       arbitrary-precision integers.  The watermark multiplication cannot live
+       in SQL: SQLite would promote products past int64 (up to
+       ``MAX_BLOCK * MAX_AMOUNT`` = 10^27) to REAL, breaking the integer-only
+       accounting rule.  The watermarks are joined back and the open lots are
+       reached through the index on ``(owner, grant_id, pos_lo)``: the
+       sargable ``pos_lo < watermark`` terminates the index range at the
+       unlock boundary, so still-locked segments are never scanned.  The exact
+       predicate ``watermark > pos_lo + claimed`` then filters the at-most-one
+       boundary lot of each grant and stays 64-bit-safe in every comparison.
+    """
+    grant_rows = conn.execute(
+        """
+        SELECT DISTINCT l.grant_id AS grant_id,
+               g.total AS total, g.start_block AS start_block, g.end_block AS end_block
+        FROM lots l JOIN grants g ON g.id = l.grant_id
+        WHERE l.owner = ?
+          AND l.claimed < l.pos_hi - l.pos_lo
+          AND ? > g.start_block
+        """,
+        (owner, block),
+    ).fetchall()
+    if not grant_rows:
+        return []
+
+    watermarks = [
+        (
+            int(row["grant_id"]),
+            unlocked_at(int(row["total"]), int(row["start_block"]), int(row["end_block"]), block),
+        )
+        for row in grant_rows
+    ]
+    values_sql = ", ".join("(?, ?)" for _ in watermarks)
+    params: list[object] = [v for pair in watermarks for v in pair]
+    params.append(owner)
+    return conn.execute(
+        f"""
+        WITH wm(grant_id, watermark) AS (VALUES {values_sql})
+        SELECT l.id AS lot_id, l.grant_id AS grant_id, l.pos_lo AS pos_lo,
+               l.pos_hi AS pos_hi, l.claimed AS claimed,
+               g.total AS g_total, g.start_block AS start_block,
+               g.end_block AS end_block, g.label AS label,
+               g.beneficiary AS beneficiary, g.created_at AS g_created_at,
+               wm.watermark AS watermark
+        FROM lots l
+        JOIN grants g ON g.id = l.grant_id
+        JOIN wm ON wm.grant_id = l.grant_id
+        WHERE l.owner = ?
+          AND l.claimed < l.pos_hi - l.pos_lo
+          AND l.pos_lo < wm.watermark
+          AND wm.watermark > l.pos_lo + l.claimed
+        """,
+        params,
+    ).fetchall()
+
+
 def claim(conn: sqlite3.Connection, *, owner: str, block: int) -> int:
-    """Pay every unlocked-but-unclaimed share owned by ``owner``."""
+    """Pay every unlocked-but-unclaimed share owned by ``owner`` in one go.
+
+    The candidate set comes from :func:`_claimable_lot_rows`, so lots that are
+    fully claimed or still fully locked are skipped inside the database rather
+    than instantiated or recomputed in Python.  Only the segments actually
+    payable now are updated, one row and one journal entry each.  Accounting
+    stays integer-only throughout, and a single grant of 10^12 base units is
+    still settled by one payment.
+    """
     now = utcnow()
     paid = 0
-    for lot, claimed in list_lots(conn, owner=owner):
-        unlocked = lot.unlocked(block)
-        payable = max(0, unlocked - claimed)
-        if payable == 0:
+    for row in _claimable_lot_rows(conn, owner, block):
+        lot_id = int(row["lot_id"])
+        pos_lo, pos_hi = int(row["pos_lo"]), int(row["pos_hi"])
+        claimed, watermark = int(row["claimed"]), int(row["watermark"])
+        # watermark > pos_lo + claimed guarantees a positive amount here;
+        # min() mirrors Lot.unlocked() when the watermark passes the lot end.
+        payable = min(pos_hi - pos_lo, watermark - pos_lo) - claimed
+        if payable <= 0:
+            # Defensive: the SQL predicate should make this unreachable.
             continue
-        conn.execute(
+        cur = conn.execute(
             "UPDATE lots SET claimed = claimed + ? WHERE id = ?",
-            (payable, lot.id),
+            (payable, lot_id),
         )
+        if cur.rowcount != 1:
+            raise RuntimeError(f"claim update touched {cur.rowcount} rows for lot {lot_id}")
         conn.execute(
             """
             INSERT INTO journal
@@ -674,14 +810,14 @@ def claim(conn: sqlite3.Connection, *, owner: str, block: int) -> int:
             (
                 now,
                 block,
-                lot.grant.id,
+                int(row["grant_id"]),
                 owner,
                 payable,
-                lot.grant.start,
-                lot.grant.end,
-                lot.pos_lo,
-                lot.pos_hi,
-                f"lot #{lot.id}",
+                int(row["start_block"]),
+                int(row["end_block"]),
+                pos_lo,
+                pos_hi,
+                f"lot #{lot_id}",
             ),
         )
         paid += payable
